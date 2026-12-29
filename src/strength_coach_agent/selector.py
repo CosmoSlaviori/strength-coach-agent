@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -17,13 +18,130 @@ class SelectionResult:
     fallback_reason: str | None = None
 
 
-_LOWER_TOKENS = ("nogi", "legs", "lower body", "lower", "łydki", "dwójki", "czwórki")
-_FOCUSED_TOKENS = (
-    "barki", "shoulders", "delts", "ohp",
-    "brzuch", "abs", "core",
-    "plecy", "back", "klatka", "chest",
-    "ręce", "arms", "biceps", "triceps",
+_FULL_BODY_PATTERN = re.compile(
+    r"\b(fbw|full[\s-]*body|cał\w*\s+ciał\w*|ogólnorozwoj\w*)\b",
+    re.I,
 )
+
+_MUSCLE_PATTERNS: tuple[tuple[re.Pattern[str], tuple[MuscleGroup, ...]], ...] = (
+    (
+        re.compile(
+            r"\b(klatk\w*|klat[ęyiaą]|piersiow\w*|chest|pecs?|pectoral\w*)\b",
+            re.I,
+        ),
+        (MuscleGroup.CHEST,),
+    ),
+    (
+        re.compile(
+            r"\b(plec\w*|grzbiet\w*|najszersz\w*|kaptur\w*|back|lats?|traps?|rhomboid\w*)\b",
+            re.I,
+        ),
+        (MuscleGroup.BACK,),
+    ),
+    (
+        re.compile(
+            r"\b(czwórk\w*|czworogłow\w*|quads?|quadriceps?)\b",
+            re.I,
+        ),
+        (MuscleGroup.QUADS,),
+    ),
+    (
+        re.compile(
+            r"\b(dwójk\w*|dwugłow\w*|poślad\w*|łydk\w*|łydek|hamstrings?|glutes?|calves|calf)\b",
+            re.I,
+        ),
+        (MuscleGroup.HAMSTRINGS,),
+    ),
+    (
+        re.compile(
+            r"\b(nog\w*|nóg|nóżk\w*|ud|uda|udach|udami|udo|legs?|lower[\s-]*body|lower|dół\s+ciała|doln\w*\s+parti\w*)\b",
+            re.I,
+        ),
+        (MuscleGroup.QUADS, MuscleGroup.HAMSTRINGS),
+    ),
+    (
+        re.compile(
+            r"\b(bark\w*|naramienn\w*|ohp|shoulders?|delts?|deltoid\w*)\b",
+            re.I,
+        ),
+        (MuscleGroup.SHOULDERS,),
+    ),
+    (
+        re.compile(
+            r"\b(ręc\w*|rąk|ręk\w*|ramion\w*|rami[ęe]\w*|biceps\w*|bic[aeu]\w*|bicek|triceps\w*|tric[aeu]\w*|tricek|przedram\w*|arms?|biceps?|triceps?|forearms?)\b",
+            re.I,
+        ),
+        (MuscleGroup.ARMS,),
+    ),
+    (
+        re.compile(
+            r"\b(brzuch\w*|brzuszk\w*|korpus\w*|skośn\w*|abs|abdominal\w*|core|obliques?)\b",
+            re.I,
+        ),
+        (MuscleGroup.CORE,),
+    ),
+    (
+        re.compile(
+            r"\b(upper[\s-]*body|upper|gór\w*\s+ciał\w*|górn\w*\s+parti\w*)\b",
+            re.I,
+        ),
+        (MuscleGroup.CHEST, MuscleGroup.BACK, MuscleGroup.SHOULDERS, MuscleGroup.ARMS),
+    ),
+    (
+        re.compile(r"\bpush\b", re.I),
+        (MuscleGroup.CHEST, MuscleGroup.SHOULDERS, MuscleGroup.ARMS),
+    ),
+    (
+        re.compile(r"\bpull\b", re.I),
+        (MuscleGroup.BACK, MuscleGroup.ARMS),
+    ),
+)
+
+
+def infer_target_muscles(prompt: str) -> tuple[MuscleGroup, ...]:
+    """Extract requested muscle groups from Polish or English prompt (including inflections)."""
+    if not prompt:
+        return ()
+
+    matched: list[MuscleGroup] = []
+    for pattern, groups in _MUSCLE_PATTERNS:
+        if pattern.search(prompt):
+            for group in groups:
+                if group not in matched:
+                    matched.append(group)
+
+    if not matched and _FULL_BODY_PATTERN.search(prompt):
+        return ()
+
+    return tuple(matched)
+
+
+def suggested_day_indices(days_per_week: int, min_rest_days: int = 1) -> list[int]:
+    days = max(1, min(days_per_week, 7))
+    presets: dict[int, list[int]] = {
+        1: [1],
+        2: [1, 4],
+        3: [1, 3, 5],
+        4: [1, 3, 5, 7] if min_rest_days >= 1 else [1, 2, 4, 5],
+        5: [1, 2, 3, 5, 6],
+        6: [1, 2, 3, 4, 5, 6],
+        7: [1, 2, 3, 4, 5, 6, 7],
+    }
+    return presets[days]
+
+
+def _prioritize_catalog(
+    catalog: list[Exercise],
+    target_muscles: tuple[MuscleGroup, ...],
+) -> list[Exercise]:
+    if not target_muscles:
+        return catalog
+    target_set = set(target_muscles)
+    matching = [ex for ex in catalog if set(ex.primary_muscles) & target_set]
+    if len(matching) >= 4:
+        return matching
+    others = [ex for ex in catalog if not (set(ex.primary_muscles) & target_set)]
+    return matching + others
 
 
 def _assert_draft_complete(
@@ -35,29 +153,36 @@ def _assert_draft_complete(
     if not plan.workouts:
         raise ValueError("incomplete_draft:empty_workouts")
 
+    all_items = [item for day in plan.workouts for item in day.items]
     covered = {
         m
-        for day in plan.workouts
-        for item in day.items
+        for item in all_items
         for m in item.exercise.primary_muscles
     }
     available = {m for ex in catalog for m in ex.primary_muscles}
-    lower_prompt = prompt.lower()
+    target_muscles = infer_target_muscles(prompt)
 
     issues: list[str] = []
     if len(plan.workouts) < profile.days_per_week:
         issues.append(f"short_week({len(plan.workouts)}/{profile.days_per_week})")
 
-    if any(tok in lower_prompt for tok in _FOCUSED_TOKENS):
-        required_muscles: tuple[MuscleGroup, ...] = ()
-    elif any(tok in lower_prompt for tok in _LOWER_TOKENS):
-        required_muscles = (MuscleGroup.QUADS,)
+    if target_muscles:
+        available_targets = [m for m in target_muscles if m in available]
+        if available_targets:
+            target_set = set(available_targets)
+            if not (covered & target_set):
+                missing = ",".join(m.value for m in available_targets)
+                issues.append(f"missing_target({missing})")
+            else:
+                on_topic = sum(
+                    1 for item in all_items if set(item.exercise.primary_muscles) & target_set
+                )
+                if on_topic * 2 < len(all_items):
+                    issues.append("off_topic_plan")
     else:
-        required_muscles = (MuscleGroup.CHEST, MuscleGroup.BACK, MuscleGroup.QUADS)
-
-    for required in required_muscles:
-        if required in available and required not in covered:
-            issues.append(f"missing_{required.value}")
+        for required in (MuscleGroup.CHEST, MuscleGroup.BACK, MuscleGroup.QUADS):
+            if required in available and required not in covered:
+                issues.append(f"missing_{required.value}")
 
     hard_issues = [i for i in issues if not i.startswith("short_week(")]
     if hard_issues:
@@ -85,6 +210,8 @@ def _build_prompt(
     catalog: list[Exercise],
     retry_feedback: str | None = None,
 ) -> str:
+    target_muscles = infer_target_muscles(prompt)
+    effective_catalog = _prioritize_catalog(catalog, target_muscles)
     compact_catalog = [
         {
             "id": ex.id,
@@ -92,24 +219,40 @@ def _build_prompt(
             "muscles": [m.value for m in ex.primary_muscles],
             "tags": list(ex.movement_tags),
         }
-        for ex in catalog
+        for ex in effective_catalog
     ]
+    day_hint = suggested_day_indices(profile.days_per_week, profile.min_rest_days_same_muscle)
     schema_hint = {
         "workouts": [
             {
-                "day_index": 1,
+                "day_index": day_hint[0],
                 "label": "Day 1 - Focus",
                 "items": [{"exercise_id": 1, "sets": 3, "reps": "6-10", "rpe": 7.5}],
             }
         ]
     }
+    if target_muscles:
+        focus_names = ", ".join(m.value for m in target_muscles)
+        focus_instruction = (
+            f"Requested muscle group focus: [{focus_names}]. "
+            "Select exercises strictly matching these requested muscle groups (do NOT add unrelated muscle groups). "
+            "Vary exercises across workout days so each day is distinct when catalog has enough options.\n"
+        )
+    else:
+        focus_instruction = (
+            "No single muscle focus specified: build a balanced multi-muscle strength plan "
+            "covering chest, back, legs (quads/hamstrings), shoulders, arms, and core across the week, "
+            "varying exercises between days.\n"
+        )
     retry_line = f"Retry requirement: {retry_feedback}\n" if retry_feedback else ""
     return (
         "Select exercises strictly from catalog ids for a strength training draft.\n"
         "Do not diagnose, treat, or prescribe rehab.\n"
-        f"Return EXACTLY {profile.days_per_week} workout objects with day_index 1..{profile.days_per_week}.\n"
-        "Include at least 2-3 exercises per day when the catalog has enough matches for the user request.\n"
-        "Prioritize exercises matching the requested focus (e.g. abs/core for 'brzuch').\n"
+        f"Return EXACTLY {profile.days_per_week} workout objects with distinct day_index values in 1..7 "
+        f"(recommended day_index sequence: {day_hint}).\n"
+        f"Respect at least {profile.min_rest_days_same_muscle} full rest day(s) between sessions training the same muscle group.\n"
+        "Include 3-4 exercises per day when the catalog has enough matching exercises.\n"
+        f"{focus_instruction}"
         f"{retry_line}"
         f"User request: {prompt}\n"
         f"Days per week: {profile.days_per_week}\n"
@@ -220,11 +363,19 @@ def _select_via_gemini(
     timeout: float,
 ) -> TrainingPlan:
     raw = _call_gemini_raw(prompt, profile, catalog, model, api_key, timeout)
-    plan = _hydrate_plan(raw, catalog, profile, prompt)
+    try:
+        plan = _hydrate_plan(raw, catalog, profile, prompt)
+    except ValueError as exc:
+        raw_retry = _call_gemini_raw(
+            prompt, profile, catalog, model, api_key, timeout, retry_feedback=str(exc)
+        )
+        return _hydrate_plan(raw_retry, catalog, profile, prompt)
+
     if len(plan.workouts) < profile.days_per_week:
+        day_hint = suggested_day_indices(profile.days_per_week, profile.min_rest_days_same_muscle)
         feedback = (
             f"returned {len(plan.workouts)}/{profile.days_per_week} days; "
-            f"output all {profile.days_per_week} days with distinct day_index 1..{profile.days_per_week}."
+            f"output all {profile.days_per_week} days with day_index {day_hint}."
         )
         raw_retry = _call_gemini_raw(
             prompt, profile, catalog, model, api_key, timeout, retry_feedback=feedback
@@ -244,11 +395,19 @@ def _select_via_ollama(
     timeout: float,
 ) -> TrainingPlan:
     raw = _call_ollama_raw(prompt, profile, catalog, model, base_url, timeout)
-    plan = _hydrate_plan(raw, catalog, profile, prompt)
+    try:
+        plan = _hydrate_plan(raw, catalog, profile, prompt)
+    except ValueError as exc:
+        raw_retry = _call_ollama_raw(
+            prompt, profile, catalog, model, base_url, timeout, retry_feedback=str(exc)
+        )
+        return _hydrate_plan(raw_retry, catalog, profile, prompt)
+
     if len(plan.workouts) < profile.days_per_week:
+        day_hint = suggested_day_indices(profile.days_per_week, profile.min_rest_days_same_muscle)
         feedback = (
             f"returned {len(plan.workouts)}/{profile.days_per_week} days; "
-            f"output all {profile.days_per_week} days with distinct day_index 1..{profile.days_per_week}."
+            f"output all {profile.days_per_week} days with day_index {day_hint}."
         )
         raw_retry = _call_ollama_raw(
             prompt, profile, catalog, model, base_url, timeout, retry_feedback=feedback
