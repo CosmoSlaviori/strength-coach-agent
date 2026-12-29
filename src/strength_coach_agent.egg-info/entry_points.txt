@@ -1,0 +1,2 @@
+[console_scripts]
+strength-coach-agent = strength_coach_agent.cli:main

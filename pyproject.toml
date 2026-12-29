@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "strength-coach-agent"
+version = "0.1.0"
+description = "Strength training planner with deterministic rules and specialist triage."
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.27",
+]
+
+[project.scripts]
+strength-coach-agent = "strength_coach_agent.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
