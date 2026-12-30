@@ -1,6 +1,0 @@
-Metadata-Version: 2.4
-Name: strength-coach-agent
-Version: 0.1.0
-Summary: Strength training planner with deterministic rules and specialist triage.
-Requires-Python: >=3.11
-Requires-Dist: httpx>=0.27

@@ -3,16 +3,43 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 
-PAIN_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\b(b[óo]l|boli|bolało|kłuje|kłucie|piecze|rwanie)\b", re.I),
-    re.compile(r"\b(uraz|kontuzj\w*|skręc\w*|zwichn\w*|naderwa\w*|zerwani\w*|złamani\w*)\b", re.I),
-    re.compile(r"\b(obrzęk|opuchlizn\w*|siniak|krwiak|drętwieni\w*|mrowieni\w*)\b", re.I),
-    re.compile(r"\b(diagnoz\w*|lecz\w*|rehabilitacj\w*|lek\w*|tablet\w*|maść)\b", re.I),
+_NEGATED_SYMPTOM = r"(b[óo]lu|kontuzji|urazu|uraz[óo]w|dolegliwo[śs]ci)"
+NEGATION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        rf"\b(bez|brak|zero)\s+(żadnego\s+|jakiegokolwiek\s+)?{_NEGATED_SYMPTOM}(\s+(ani|i|lub)\s+{_NEGATED_SYMPTOM})*\b",
+        re.I,
+    ),
+    re.compile(
+        rf"\bnie\s+(mam|odczuwam)\s+(żadnego\s+|jakiegokolwiek\s+)?{_NEGATED_SYMPTOM}(\s+(ani|i|lub)\s+{_NEGATED_SYMPTOM})*\b",
+        re.I,
+    ),
+    re.compile(r"\b(nic\s+)?nie\s+boli\b", re.I),
+    re.compile(
+        r"\b(no|without|zero)\s+(active\s+)?(pain|injury|injuries)(\s+(or|and)\s+(pain|injury|injuries))*\b",
+        re.I,
+    ),
+    re.compile(r"\bpain[\s-]*free\b", re.I),
 )
+
+PAIN_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(b[óo]l\w*|boli|bolało|kłuje|kłucie|piecze|rwanie|strzyka|przeskoczyło)\b", re.I),
+    re.compile(r"\b(uraz\w*|kontuzj\w*|skręc\w*|zwichn\w*|naderwa\w*|zerwani\w*|złamani\w*|dyskopati\w*|przepuklin\w*|zapaleni\w*)\b", re.I),
+    re.compile(r"\b(obrzęk\w*|opuchlizn\w*|siniak\w*|krwiak\w*|drętwieni\w*|mrowieni\w*|rw[aęy]\s+kulszow\w*|łokie[ćc]\s+tenisist\w*)\b", re.I),
+    re.compile(r"\b(diagnoz\w*|lecz\w*|rehabilitacj\w*|lek(i|ów|ami|ach|arstw\w*)?|tablet\w*|maść|maści)\b", re.I),
+    re.compile(r"\b(pain|painful|hurts?|hurting|ach(e|es|ing)|injur(y|ed|ies)|sprain\w*|strain\w*|torn|tear|swelling|numbness|tingling|diagnos\w*|rehab\w*|medication)\b", re.I),
+)
+
+
+def _strip_explicit_negations(text: str) -> str:
+    cleaned = text
+    for pattern in NEGATION_PATTERNS:
+        cleaned = pattern.sub(" ", cleaned)
+    return cleaned
 
 SPECIALIST_REFERRAL_MESSAGE = (
     "Zgłaszasz ból, objaw urazu lub kwestię wymagającą oceny medycznej. "
@@ -30,22 +57,33 @@ class TriageResult:
     message: str | None = None
 
 
-def _post_json(url: str, payload: dict, timeout: float) -> dict:
+_RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
+
+
+def _post_json(url: str, payload: dict, timeout: float, max_retries: int = 3) -> dict:
     body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=body,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    for attempt in range(max_retries + 1):
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code in _RETRYABLE_HTTP_CODES and attempt < max_retries:
+                time.sleep(1.5 * (2**attempt))
+                continue
+            raise
+    raise RuntimeError("unreachable")
 
 
 def _classify_injury_with_llm(
     user_message: str,
     *,
-    gemini_model: str = "gemini-2.5-flash",
+    gemini_model: str = "gemini-3.5-flash-lite",
     ollama_model: str = "qwen2.5:14b",
     ollama_url: str | None = None,
     timeout: float = float(os.getenv("TRIAGE_TIMEOUT", "120.0")),
@@ -74,9 +112,12 @@ def _classify_injury_with_llm(
             data = _post_json(url, payload, timeout=timeout)
             text = data["candidates"][0]["content"]["parts"][0]["text"]
             parsed = json.loads(text)
-            if parsed.get("decision") == "allow":
+            if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                parsed = parsed[0]
+            if isinstance(parsed, dict) and parsed.get("decision") == "allow":
                 return False, f"llm_allow:{parsed.get('reason', 'ok')}"
-            return True, f"llm_refer:{parsed.get('reason', 'flagged')}"
+            reason_tag = parsed.get("reason", "flagged") if isinstance(parsed, dict) else "flagged"
+            return True, f"llm_refer:{reason_tag}"
         except Exception as exc:
             gemini_err = type(exc).__name__
     else:
@@ -94,9 +135,12 @@ def _classify_injury_with_llm(
         }
         data = _post_json(f"{endpoint}/api/chat", payload, timeout=timeout)
         parsed = json.loads(data["message"]["content"])
-        if parsed.get("decision") == "allow":
+        if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+            parsed = parsed[0]
+        if isinstance(parsed, dict) and parsed.get("decision") == "allow":
             return False, f"ollama_allow:{parsed.get('reason', 'ok')}"
-        return True, f"ollama_refer:{parsed.get('reason', 'flagged')}"
+        reason_tag = parsed.get("reason", "flagged") if isinstance(parsed, dict) else "flagged"
+        return True, f"ollama_refer:{reason_tag}"
     except Exception as exc:
         # Fail closed: don't waive safety if both classifiers are unavailable.
         return True, f"llm_triage_unavailable({gemini_err},{type(exc).__name__})"
@@ -106,12 +150,13 @@ def evaluate_triage(
     user_message: str,
     *,
     use_llm: bool = False,
-    gemini_model: str = "gemini-2.5-flash",
+    gemini_model: str = "gemini-3.5-flash-lite",
     ollama_model: str = "qwen2.5:14b",
     ollama_url: str | None = None,
 ) -> TriageResult:
+    sanitized_message = _strip_explicit_negations(user_message)
     for pattern in PAIN_PATTERNS:
-        match = pattern.search(user_message)
+        match = pattern.search(sanitized_message)
         if match:
             return TriageResult(
                 blocked=True,

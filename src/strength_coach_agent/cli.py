@@ -111,8 +111,8 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--gemini-model",
-        default="gemini-2.5-flash",
-        help="Gemini model name (default: gemini-2.5-flash).",
+        default="gemini-3.5-flash-lite",
+        help="Gemini model name (default: gemini-3.5-flash-lite).",
     )
     parser.add_argument(
         "--ollama-model",
@@ -197,9 +197,14 @@ def _draft_plan_from_catalog(
     prompt: str = "",
     min_rest_days: int = 1,
     max_weekly_sets: int = 16,
+    restrictions: Sequence[str] = (),
 ) -> TrainingPlan:
+    blocked_tags = set(restrictions)
+    safe_exercises = [
+        ex for ex in exercises if not (set(ex.movement_tags) & blocked_tags)
+    ] or exercises
     by_muscle: dict[MuscleGroup, list[Exercise]] = defaultdict(list)
-    for ex in exercises:
+    for ex in safe_exercises:
         for muscle in ex.primary_muscles:
             if ex not in by_muscle[muscle]:
                 by_muscle[muscle].append(ex)
@@ -349,6 +354,7 @@ def main(argv: list[str] | None = None) -> int:
             prompt=args.prompt,
             min_rest_days=args.min_rest_days,
             max_weekly_sets=args.max_sets,
+            restrictions=args.restrict,
         )
 
         if args.no_llm:

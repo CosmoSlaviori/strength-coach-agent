@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -118,6 +119,11 @@ def infer_target_muscles(prompt: str) -> tuple[MuscleGroup, ...]:
 
 def suggested_day_indices(days_per_week: int, min_rest_days: int = 1) -> list[int]:
     days = max(1, min(days_per_week, 7))
+    if min_rest_days >= 2:
+        step = min_rest_days + 1
+        spaced = [1 + i * step for i in range(days) if 1 + i * step <= 7]
+        if len(spaced) == days:
+            return spaced
     presets: dict[int, list[int]] = {
         1: [1],
         2: [1, 4],
@@ -189,14 +195,31 @@ def _assert_draft_complete(
         raise ValueError("incomplete_draft:" + ",".join(issues))
 
 
-def _post_json(url: str, payload: dict, headers: dict[str, str], timeout: float) -> dict:
+_RETRYABLE_HTTP_CODES = {429, 500, 502, 503, 504}
+
+
+def _post_json(
+    url: str,
+    payload: dict,
+    headers: dict[str, str],
+    timeout: float,
+    max_retries: int = 3,
+) -> dict:
     body = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    for attempt in range(max_retries + 1):
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code in _RETRYABLE_HTTP_CODES and attempt < max_retries:
+                time.sleep(1.5 * (2**attempt))
+                continue
+            raise
+    raise RuntimeError("unreachable")
 
 
-def _extract_json_object(text: str) -> dict:
+def _extract_json_object(text: str) -> dict | list:
     cleaned = text.strip()
     if cleaned.startswith("```"):
         lines = [ln for ln in cleaned.splitlines() if not ln.strip().startswith("```")]
@@ -264,16 +287,33 @@ def _build_prompt(
 
 
 def _hydrate_plan(
-    raw: dict,
+    raw: dict | list,
     catalog: list[Exercise],
     profile: AthleteProfile,
     prompt: str = "",
 ) -> TrainingPlan:
+    if isinstance(raw, list):
+        workouts_raw = raw
+    elif isinstance(raw, dict):
+        workouts_raw = raw.get("workouts", [])
+    else:
+        raise ValueError("Model returned unexpected JSON payload type.")
+
+    if not isinstance(workouts_raw, list):
+        raise ValueError("Model returned non-list workouts payload.")
+
     by_id = {ex.id: ex for ex in catalog}
     workouts: list[WorkoutDay] = []
-    for idx, day_obj in enumerate(raw.get("workouts", [])[: profile.days_per_week], start=1):
+    for idx, day_obj in enumerate(workouts_raw[: profile.days_per_week], start=1):
+        if not isinstance(day_obj, dict):
+            continue
         items: list[PlannedSet] = []
-        for item in day_obj.get("items", []):
+        raw_items = day_obj.get("items", [])
+        if not isinstance(raw_items, list):
+            continue
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
             ex = by_id.get(item.get("exercise_id"))
             if ex is None:
                 continue
@@ -424,7 +464,7 @@ def select_draft_plan(
     catalog: list[Exercise],
     deterministic_fallback: TrainingPlan,
     *,
-    gemini_model: str = "gemini-2.5-flash",
+    gemini_model: str = "gemini-3.5-flash-lite",
     ollama_model: str = "qwen2.5:14b",
     ollama_url: str | None = None,
     timeout: float = 180.0,
@@ -438,7 +478,7 @@ def select_draft_plan(
         try:
             plan = _select_via_gemini(prompt, profile, catalog, gemini_model, api_key, timeout)
             return SelectionResult(plan=plan, provider="gemini", model=gemini_model)
-        except (urllib.error.URLError, TimeoutError, KeyError, ValueError, json.JSONDecodeError) as exc:
+        except (urllib.error.URLError, TimeoutError, KeyError, ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
             fallback_reason = f"gemini_failed: {type(exc).__name__}: {exc}"
     else:
         fallback_reason = "gemini_key_missing"
@@ -451,7 +491,7 @@ def select_draft_plan(
             model=ollama_model,
             fallback_reason=fallback_reason,
         )
-    except (urllib.error.URLError, TimeoutError, KeyError, ValueError, json.JSONDecodeError) as exc:
+    except (urllib.error.URLError, TimeoutError, KeyError, ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
         combined_reason = f"{fallback_reason}; ollama_failed: {type(exc).__name__}: {exc}"
         return SelectionResult(
             plan=deterministic_fallback,
